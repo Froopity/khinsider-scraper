@@ -12,6 +12,32 @@ import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, unquote
 import time
+from mutagen.mp3 import MP3
+from mutagen.id3 import ID3, TRCK
+
+def apply_track_number(filepath, track_num):
+    """Apply track number tag to MP3 file if it doesn't have one."""
+    try:
+        audio = MP3(filepath, ID3=ID3)
+
+        # Check if track number already exists
+        if audio.tags is None:
+            audio.add_tags()
+
+        # Check if TRCK tag exists
+        has_track = False
+        if audio.tags is not None:
+            has_track = 'TRCK' in audio.tags and audio.tags['TRCK'].text[0]
+
+        if not has_track:
+            audio.tags['TRCK'] = TRCK(encoding=3, text=str(track_num))
+            audio.save()
+            print(f"  Applied track number: {track_num}")
+        else:
+            print(f"  Track number already exists: {audio.tags['TRCK'].text[0]}")
+
+    except Exception as e:
+        print(f"  Error applying track number tag: {e}")
 
 def scrape_album(url):
     """Scrape and download all MP3s from a KHInsider album page."""
@@ -35,28 +61,43 @@ def scrape_album(url):
     soup = BeautifulSoup(response.text, 'html.parser')
 
     # Find all song links from the songlist table only
-    song_links = []
+    song_data = []  # Store tuples of (track_number, song_url)
 
     table = soup.find('table', id='songlist')
     if not table:
         print("Error: Could not find songlist table")
         return
 
-    # Get links from songlist table only
-    for link in table.find_all('a', href=True):
-        href = link['href']
-        # Only get song page links (not direct mp3 links or other links)
-        if '/game-soundtracks/album/' in href and href.count('/') > 3:
-            song_url = urljoin(url, href)
-            if song_url not in song_links:
-                song_links.append(song_url)
+    # Get links and track numbers from songlist table rows
+    rows = table.find('tbody').find_all('tr') if table.find('tbody') else table.find_all('tr')
 
-    print(f"Found {len(song_links)} tracks")
+    for row in rows:
+        cells = row.find_all('td')
+        if not cells:
+            continue
+
+        # First cell typically contains track number
+        track_num = None
+        if cells[0].get_text(strip=True).isdigit():
+            track_num = int(cells[0].get_text(strip=True))
+
+        # Find the song link in this row
+        for link in row.find_all('a', href=True):
+            href = link['href']
+            # Only get song page links (not direct mp3 links or other links)
+            if '/game-soundtracks/album/' in href and href.count('/') > 3:
+                song_url = urljoin(url, href)
+                # Avoid duplicates
+                if not any(song_url == s[1] for s in song_data):
+                    song_data.append((track_num, song_url))
+                break
+
+    print(f"Found {len(song_data)} tracks")
 
     # Download each song
-    for i, song_url in enumerate(song_links, 1):
+    for i, (track_num, song_url) in enumerate(song_data, 1):
         try:
-            print(f"\n[{i}/{len(song_links)}] Fetching: {song_url.split('/')[-1]}")
+            print(f"\n[{i}/{len(song_data)}] Fetching: {song_url.split('/')[-1]}")
 
             # Get the song page to find the actual MP3 download link
             song_response = requests.get(song_url, headers=headers)
@@ -88,9 +129,11 @@ def scrape_album(url):
             filename = unquote(mp3_link.split('/')[-1])
             filepath = os.path.join(album_name, filename)
 
-            # Skip if already downloaded
+            # Skip download if already exists, but still check track number
             if os.path.exists(filepath):
                 print(f"  Already exists: {filename}")
+                if track_num is not None:
+                    apply_track_number(filepath, track_num)
                 continue
 
             print(f"  Downloading: {filename}")
@@ -104,6 +147,10 @@ def scrape_album(url):
                     f.write(chunk)
 
             print(f"  Saved: {filename}")
+
+            # Apply track number tag if available
+            if track_num is not None:
+                apply_track_number(filepath, track_num)
 
             # Be polite to the server
             time.sleep(0.5)
